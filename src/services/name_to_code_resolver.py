@@ -63,7 +63,7 @@ def _infer_market_from_code(code: str) -> str:
     if not code:
         return ""
     code_upper = code.upper()
-    if code_upper.startswith("HK"):
+    if re.match(r'^HK\d{1,5}$', code_upper):
         return "hk"
     if code_upper.endswith(".T"):
         return "jp"

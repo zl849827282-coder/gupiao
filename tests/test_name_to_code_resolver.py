@@ -107,6 +107,13 @@ class TestInferMarketFromCode:
     def test_cn_and_hk(self):
         assert _infer_market_from_code("600519") == "a"
         assert _infer_market_from_code("00700") == "hk"
+        assert _infer_market_from_code("HK00700") == "hk"
+
+    def test_hk_prefix_only_with_digits(self):
+        """HK 前缀仅当后接数字时才判为港股，HKD/HK 纯字母是美股"""
+        assert _infer_market_from_code("HK00700") == "hk"
+        assert _infer_market_from_code("HKD") == "us"
+        assert _infer_market_from_code("HK") == "us"
 
     def test_tw_jp_kr_exchanges(self):
         """台/日/韩交易所后缀应正确识别"""
@@ -347,6 +354,20 @@ class TestResolveNameToCodeList:
         """A股BABA → 代码市场 us ≠ 提示 a，过滤后返回空"""
         results = resolve_name_to_code_list("A股BABA")
         assert results == []
+
+    def test_hkd_is_us_not_hk(self):
+        """HKD 是美股代码，不应被 HK 前缀误判为港股"""
+        results = resolve_name_to_code_list("HKD")
+        assert len(results) == 1
+        assert results[0]["code"] == "HKD"
+        assert results[0]["market"] == "us"
+
+    def test_hkd_us_suffix_consistent(self):
+        """美股HKD → 代码推断 us，提示 us 匹配 → 返回 HKD"""
+        results = resolve_name_to_code_list("美股HKD")
+        assert len(results) == 1
+        assert results[0]["code"] == "HKD"
+        assert results[0]["market"] == "us"
 
     # ---- 带 market 后缀过滤 ----
 

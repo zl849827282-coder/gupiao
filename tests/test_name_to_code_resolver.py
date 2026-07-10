@@ -239,6 +239,13 @@ class TestResolveNameToCodeList:
         assert results[0]["code"] == "09988"
         assert results[0]["market"] == "hk"
 
+    def test_ali_hk_prefix_disambiguates(self):
+        """港股阿里 → 仅港股 09988（市场前缀）"""
+        results = resolve_name_to_code_list("港股阿里")
+        assert len(results) == 1
+        assert results[0]["code"] == "09988"
+        assert results[0]["market"] == "hk"
+
     # ---- 子串匹配 ----
 
     def test_maotai_substring_match(self):

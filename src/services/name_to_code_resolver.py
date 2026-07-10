@@ -100,6 +100,20 @@ def _strip_market_suffix(name: str) -> Tuple[str, Optional[str]]:
     return name, None
 
 
+def _strip_market_prefix(name: str) -> Tuple[str, Optional[str]]:
+    """从名称开头剥离市场前缀，返回 (base_name, market)。
+
+    Examples:
+        "港股阿里" → ("阿里", "hk")
+        "美股腾讯" → ("腾讯", "us")
+        "贵州茅台" → ("贵州茅台", None)
+    """
+    for prefix in _MARKET_SUFFIXES_SORTED:
+        if name.startswith(prefix) and len(name) > len(prefix):
+            return name[len(prefix):], _MARKET_SUFFIX_TO_MARKET[prefix]
+    return name, None
+
+
 def _build_local_name_indexes(code_to_name: Dict[str, str]) -> Tuple[Dict[str, str], Set[str]]:
     """
     Build cached local lookup structures:
@@ -307,8 +321,10 @@ def resolve_name_to_code_list(name: str) -> List[Dict[str, str]]:
     if not s:
         return []
 
-    # 0. Strip market suffix
+    # 0. Strip market suffix/prefix (e.g. "阿里港股" or "港股阿里")
     base_name, market = _strip_market_suffix(s)
+    if market is None:
+        base_name, market = _strip_market_prefix(s)
 
     results: Dict[str, Dict[str, str]] = {}  # code → entry, for dedup
 

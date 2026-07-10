@@ -69,7 +69,7 @@ def _infer_market_from_code(code: str) -> str:
         return "hk"
     if re.match(r'^\d{6}$', code_upper):
         return "a"
-    if re.match(r'^[A-Z]{1,5}$', code_upper):
+    if re.match(r'^[A-Z]{1,5}(\.[A-Z]{1,3})?$', code_upper):
         return "us"
     return ""
 
@@ -335,10 +335,12 @@ def resolve_name_to_code_list(name: str) -> List[Dict[str, str]]:
             mkt = _infer_market_from_code(normalized)
             results[normalized] = {"code": normalized, "name": normalized, "market": mkt}
             return list(results.values())
-        if market and _is_code_like(base_name):
-            normalized = _normalize_code(base_name)
-            if normalized:
-                results[normalized] = {"code": normalized, "name": normalized, "market": market}
+
+    # 1b. Market-stripped base is code-like (e.g. "600519A股", "BABA美股")
+    if market and _is_code_like(base_name):
+        normalized = _normalize_code(base_name)
+        if normalized:
+            results[normalized] = {"code": normalized, "name": normalized, "market": market}
 
     # 2. Exact name match in local unique-name map
     if base_name in _LOCAL_REVERSE_MAP:
@@ -354,17 +356,18 @@ def resolve_name_to_code_list(name: str) -> List[Dict[str, str]]:
     # 4. Substring matches from STOCK_NAME_MAP
     _add_substring_matches(base_name, STOCK_NAME_MAP, results)
 
-    # 5. AkShare: exact + substring matches
-    akshare_map = _get_akshare_name_to_code()
-    if akshare_map and _contains_cjk(base_name):
-        if base_name in akshare_map:
-            code = akshare_map[base_name]
-            if code not in results:
-                results[code] = {
-                    "code": code, "name": base_name,
-                    "market": _infer_market_from_code(code),
-                }
-        _add_substring_matches(base_name, akshare_map, results)
+    # 5. AkShare: exact + substring matches (CJK input only)
+    if _contains_cjk(base_name):
+        akshare_map = _get_akshare_name_to_code()
+        if akshare_map:
+            if base_name in akshare_map:
+                code = akshare_map[base_name]
+                if code not in results:
+                    results[code] = {
+                        "code": code, "name": base_name,
+                        "market": _infer_market_from_code(code),
+                    }
+            _add_substring_matches(base_name, akshare_map, results)
 
     # Sort: A股 → 港股 → 美股, then by code
     sorted_results = sorted(

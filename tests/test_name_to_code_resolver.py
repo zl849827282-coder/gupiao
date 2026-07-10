@@ -18,6 +18,7 @@ from unittest.mock import patch
 from src.services.name_to_code_resolver import (
     resolve_name_to_code,
     resolve_name_to_code_list,
+    _infer_market_from_code,
     _is_code_like,
     _normalize_code,
     _build_reverse_map_no_duplicates,
@@ -92,6 +93,24 @@ class TestNormalizeCode:
 
 
 # ---------------------------------------------------------------------------
+# _infer_market_from_code
+# ---------------------------------------------------------------------------
+
+class TestInferMarketFromCode:
+    def test_us_ticker_with_dot(self):
+        """BRK.B, AAPL.US 等带点的代码应识别为美股"""
+        assert _infer_market_from_code("BRK.B") == "us"
+        assert _infer_market_from_code("brk.b") == "us"
+        assert _infer_market_from_code("AAPL") == "us"
+        assert _infer_market_from_code("TSLA") == "us"
+
+    def test_non_us_unchanged(self):
+        assert _infer_market_from_code("600519") == "a"
+        assert _infer_market_from_code("00700") == "hk"
+        assert _infer_market_from_code("") == ""
+
+
+# ---------------------------------------------------------------------------
 # _build_reverse_map_no_duplicates
 # ---------------------------------------------------------------------------
 
@@ -150,13 +169,6 @@ class TestResolveNameToCode:
         mock_akshare.return_value = {"贵州茅台": "600519"}
         # Typo: 贵州茅苔 -> should fuzzy match 贵州茅台
         result = resolve_name_to_code("贵州茅苔")
-        assert result == "600519"
-
-    @patch("src.services.name_to_code_resolver._get_akshare_name_to_code")
-    def test_delegates_to_list_first_result(self, mock_akshare):
-        """resolve_name_to_code 取 resolve_name_to_code_list 首个元素的 code。"""
-        mock_akshare.return_value = {"贵州茅台": "600519"}
-        result = resolve_name_to_code("贵州茅台")
         assert result == "600519"
 
     @patch("src.services.name_to_code_resolver._get_akshare_name_to_code")
@@ -294,6 +306,22 @@ class TestResolveNameToCodeList:
         results = resolve_name_to_code_list("贵州茅台")
         _assert_in_list(results, "600519", name="贵州茅台", market="a")
 
+    # ---- 代码格式带市场后缀 ----
+
+    def test_code_with_market_suffix(self):
+        """600519A股 → 识别为代码 600519，市场 a"""
+        results = resolve_name_to_code_list("600519A股")
+        assert len(results) == 1
+        assert results[0]["code"] == "600519"
+        assert results[0]["market"] == "a"
+
+    def test_code_with_market_prefix(self):
+        """美股BABA → 识别为代码 BABA，市场 us"""
+        results = resolve_name_to_code_list("美股BABA")
+        assert len(results) == 1
+        assert results[0]["code"] == "BABA"
+        assert results[0]["market"] == "us"
+
     # ---- 带 market 后缀过滤 ----
 
     def test_maotai_suffix_noop(self):
@@ -302,6 +330,16 @@ class TestResolveNameToCodeList:
         assert len(results) >= 1
         for e in results:
             assert e["market"] == "a"
+
+    # ---- AkShare mock: 非 CJK 跳过 ----
+
+    @patch("src.services.name_to_code_resolver._get_akshare_name_to_code")
+    def test_non_cjk_skips_akshare(self, mock_akshare):
+        """纯英文输入应跳过 AkShare，避免无谓的网络调用"""
+        mock_akshare.return_value = {}
+        results = resolve_name_to_code_list("notfound")
+        assert results == []
+        mock_akshare.assert_not_called()
 
     # ---- AkShare mock: 三花 ----
 

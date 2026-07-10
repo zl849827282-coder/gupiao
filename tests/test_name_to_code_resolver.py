@@ -8,6 +8,8 @@ Covers:
 - AkShare fallback (mocked)
 - Fuzzy match (difflib)
 - Ambiguous names return None
+- resolve_name_to_code_list (multi-candidate, market-sorted)
+- Market suffix disambiguation
 """
 
 import pytest
@@ -15,6 +17,7 @@ from unittest.mock import patch
 
 from src.services.name_to_code_resolver import (
     resolve_name_to_code,
+    resolve_name_to_code_list,
     _is_code_like,
     _normalize_code,
     _build_reverse_map_no_duplicates,
@@ -150,6 +153,13 @@ class TestResolveNameToCode:
         assert result == "600519"
 
     @patch("src.services.name_to_code_resolver._get_akshare_name_to_code")
+    def test_delegates_to_list_first_result(self, mock_akshare):
+        """resolve_name_to_code 取 resolve_name_to_code_list 首个元素的 code。"""
+        mock_akshare.return_value = {"贵州茅台": "600519"}
+        result = resolve_name_to_code("贵州茅台")
+        assert result == "600519"
+
+    @patch("src.services.name_to_code_resolver._get_akshare_name_to_code")
     def test_returns_none_when_no_match(self, mock_akshare):
         mock_akshare.return_value = {}
         result = resolve_name_to_code("不存在的股票名称xyz")
@@ -160,3 +170,163 @@ class TestResolveNameToCode:
         result = resolve_name_to_code("aaaaaaa")
         assert result is None
         mock_akshare.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# resolve_name_to_code_list — 多候选列表解析
+# ---------------------------------------------------------------------------
+
+
+def _assert_in_list(
+    results, code, name=None, market=None, msg=None,
+):
+    """Assert that *results* contains an entry matching the given fields."""
+    for entry in results:
+        if entry["code"] != code:
+            continue
+        if name is not None and entry["name"] != name:
+            continue
+        if market is not None and entry["market"] != market:
+            continue
+        return  # all matched
+    details = [(e["code"], e["name"], e["market"]) for e in results]
+    pytest.fail(
+        f"{msg or 'entry not found'}: expected ({code}, {name}, {market}), "
+        f"got {details}"
+    )
+
+
+class TestResolveNameToCodeList:
+    """测试多候选列表解析（本地 STOCK_NAME_MAP 数据）。"""
+
+    def test_empty_input(self):
+        assert resolve_name_to_code_list("") == []
+        assert resolve_name_to_code_list(None) == []  # type: ignore
+
+    def test_code_input_single_result(self):
+        results = resolve_name_to_code_list("600519")
+        assert len(results) == 1
+        assert results[0] == {"code": "600519", "name": "600519", "market": "a"}
+
+    def test_code_input_with_suffix(self):
+        results = resolve_name_to_code_list("600519.SH")
+        assert len(results) == 1
+        assert results[0]["code"] == "600519"
+
+    def test_us_ticker_single_result(self):
+        results = resolve_name_to_code_list("AAPL")
+        assert len(results) == 1
+        assert results[0] == {"code": "AAPL", "name": "AAPL", "market": "us"}
+
+    # ---- 跨市场歧义 ----
+
+    def test_ali_cross_market_hk_and_us(self):
+        """阿里 → 港股(09988) + 美股(BABA)，A股优先在前"""
+        results = resolve_name_to_code_list("阿里")
+        _assert_in_list(results, "09988", market="hk")
+        _assert_in_list(results, "BABA", market="us")
+        # 港股应在美股前
+        hk_idx = next(i for i, e in enumerate(results) if e["code"] == "09988")
+        us_idx = next(i for i, e in enumerate(results) if e["code"] == "BABA")
+        assert hk_idx < us_idx, (
+            f"港股(09988) should come before 美股(BABA), got {results}"
+        )
+
+    def test_ali_hk_suffix_disambiguates(self):
+        """阿里港股 → 仅港股 09988"""
+        results = resolve_name_to_code_list("阿里港股")
+        assert len(results) == 1
+        assert results[0]["code"] == "09988"
+        assert results[0]["market"] == "hk"
+
+    # ---- 子串匹配 ----
+
+    def test_maotai_substring_match(self):
+        """茅台 → 贵州茅台 (600519)"""
+        results = resolve_name_to_code_list("茅台")
+        _assert_in_list(results, "600519", name="贵州茅台", market="a")
+
+    def test_changshan_two_a_shares(self):
+        """常山 → 常山北明 + 常山药业"""
+        results = resolve_name_to_code_list("常山")
+        codes = {e["code"] for e in results}
+        assert "000158" in codes, f"Expected 常山北明(000158) in {results}"
+        assert "300255" in codes, f"Expected 常山药业(300255) in {results}"
+        # 均为A股
+        for e in results:
+            assert e["market"] == "a"
+
+    def test_dongfang_limit_5(self):
+        """东方 → 最多 5 条结果"""
+        results = resolve_name_to_code_list("东方")
+        assert len(results) <= 5
+        assert len(results) >= 1, f"Expected at least 1 result for '东方', got {results}"
+        # 全部为A股
+        for e in results:
+            assert e["market"] == "a", (
+                f"All '东方' results should be A-share, got {e}"
+            )
+
+    # ---- 市场排序 ----
+
+    def test_market_sort_order(self):
+        """多市场结果按 A股 → 港股 → 美股 排序"""
+        results = resolve_name_to_code_list("阿里")
+        markets = [e["market"] for e in results]
+        # 验证排序：先出现的市场序号不大于后出现的
+        order = {"a": 0, "hk": 1, "us": 2}
+        for i in range(len(markets) - 1):
+            assert order.get(markets[i], 99) <= order.get(markets[i + 1], 99), (
+                f"Market order violation at index {i}: {markets}"
+            )
+
+    # ---- 确定性名称 ----
+
+    def test_exact_name_single_result(self):
+        """全名精确匹配返回单个结果"""
+        results = resolve_name_to_code_list("贵州茅台")
+        _assert_in_list(results, "600519", name="贵州茅台", market="a")
+
+    # ---- 带 market 后缀过滤 ----
+
+    def test_maotai_suffix_noop(self):
+        """茅台A股（无其他市场冲突）"""
+        results = resolve_name_to_code_list("茅台A股")
+        assert len(results) >= 1
+        for e in results:
+            assert e["market"] == "a"
+
+    # ---- AkShare mock: 三花 ----
+
+    @patch("src.services.name_to_code_resolver._get_akshare_name_to_code")
+    def test_sanhua_akshare_a_share(self, mock_akshare):
+        """三花 → A股（通过 AkShare）"""
+        mock_akshare.return_value = {
+            "三花智控": "002050",
+            "三花股份": "002050",
+        }
+        results = resolve_name_to_code_list("三花")
+        _assert_in_list(results, "002050", name="三花智控", market="a")
+
+    @patch("src.services.name_to_code_resolver._get_akshare_name_to_code")
+    def test_sanhua_hk_suffix_empty_when_no_hk_data(self, mock_akshare):
+        """三花港股 → 无结果（数据中无港股三花）"""
+        mock_akshare.return_value = {
+            "三花智控": "002050",
+        }
+        results = resolve_name_to_code_list("三花港股")
+        # AkShare 只有 A 股，suffix 过滤到 hk → 空
+        assert len(results) == 0
+
+    @patch("src.services.name_to_code_resolver._get_akshare_name_to_code")
+    def test_sanhua_akshare_substring_multiple(self, mock_akshare):
+        """三花子串匹配到 AkShare 中的多个结果"""
+        mock_akshare.return_value = {
+            "三花智控": "002050",
+            "三花控股": "002050",  # same code → dedup
+            "三花集团": "000001",  # different code
+        }
+        results = resolve_name_to_code_list("三花")
+        codes = {e["code"] for e in results}
+        assert "002050" in codes
+        assert "000001" in codes

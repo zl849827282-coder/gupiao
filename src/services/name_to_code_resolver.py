@@ -59,12 +59,18 @@ def _build_reverse_map_no_duplicates(
 
 
 def _infer_market_from_code(code: str) -> str:
-    """根据代码格式推断市场: a / hk / us / ""。"""
+    """根据代码格式推断市场: a / hk / us / tw / jp / kr / ""。"""
     if not code:
         return ""
     code_upper = code.upper()
     if code_upper.startswith("HK"):
         return "hk"
+    if code_upper.endswith(".T"):
+        return "jp"
+    if code_upper.endswith(".TW") or code_upper.endswith(".TWO"):
+        return "tw"
+    if code_upper.endswith(".KS") or code_upper.endswith(".KQ"):
+        return "kr"
     if re.match(r'^\d{5}$', code_upper):
         return "hk"
     if re.match(r'^\d{6}$', code_upper):
@@ -292,8 +298,8 @@ def resolve_name_to_code(name: str) -> Optional[str]:
     return None
 
 
-# 市场排序优先级: A股 → 港股 → 美股
-_MARKET_ORDER: Dict[str, int] = {"a": 0, "hk": 1, "us": 2}
+# 市场排序优先级: A股 → 港股 → 美股 → 台股 → 日股 → 韩股
+_MARKET_ORDER: Dict[str, int] = {"a": 0, "hk": 1, "us": 2, "tw": 3, "jp": 4, "kr": 5}
 
 
 def resolve_name_to_code_list(name: str) -> List[Dict[str, str]]:
@@ -336,11 +342,17 @@ def resolve_name_to_code_list(name: str) -> List[Dict[str, str]]:
             results[normalized] = {"code": normalized, "name": normalized, "market": mkt}
             return list(results.values())
 
-    # 1b. Market-stripped base is code-like (e.g. "600519A股", "BABA美股")
+    # 1b. Market-stripped base is code-like (e.g. "600519A股", "美股BABA")
     if market and _is_code_like(base_name):
         normalized = _normalize_code(base_name)
         if normalized:
-            results[normalized] = {"code": normalized, "name": normalized, "market": market}
+            # Market is inferred from the code, not from the user hint.
+            # The user hint is used for filtering below (step 6), allowing
+            # "美股600519" to correctly return [] since 600519 is an A-share.
+            results[normalized] = {
+                "code": normalized, "name": normalized,
+                "market": _infer_market_from_code(normalized),
+            }
 
     # 2. Exact name match in local unique-name map
     if base_name in _LOCAL_REVERSE_MAP:
@@ -356,8 +368,9 @@ def resolve_name_to_code_list(name: str) -> List[Dict[str, str]]:
     # 4. Substring matches from STOCK_NAME_MAP
     _add_substring_matches(base_name, STOCK_NAME_MAP, results)
 
-    # 5. AkShare: exact + substring matches (CJK input only)
-    if _contains_cjk(base_name):
+    # 5. AkShare fallback: only when local results are empty AND the user
+    #    hasn't filtered to a non-A-share market (AkShare only provides A-shares).
+    if _contains_cjk(base_name) and not results and market != "hk" and market != "us":
         akshare_map = _get_akshare_name_to_code()
         if akshare_map:
             if base_name in akshare_map:

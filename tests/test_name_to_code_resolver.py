@@ -104,10 +104,21 @@ class TestInferMarketFromCode:
         assert _infer_market_from_code("AAPL") == "us"
         assert _infer_market_from_code("TSLA") == "us"
 
-    def test_non_us_unchanged(self):
+    def test_cn_and_hk(self):
         assert _infer_market_from_code("600519") == "a"
         assert _infer_market_from_code("00700") == "hk"
+
+    def test_tw_jp_kr_exchanges(self):
+        """台/日/韩交易所后缀应正确识别"""
+        assert _infer_market_from_code("2330.TW") == "tw"
+        assert _infer_market_from_code("2330.TWO") == "tw"
+        assert _infer_market_from_code("7203.T") == "jp"
+        assert _infer_market_from_code("005930.KS") == "kr"
+        assert _infer_market_from_code("005930.KQ") == "kr"
+
+    def test_empty_or_unknown(self):
         assert _infer_market_from_code("") == ""
+        assert _infer_market_from_code("??") == ""
 
 
 # ---------------------------------------------------------------------------
@@ -265,8 +276,13 @@ class TestResolveNameToCodeList:
         results = resolve_name_to_code_list("茅台")
         _assert_in_list(results, "600519", name="贵州茅台", market="a")
 
-    def test_changshan_two_a_shares(self):
-        """常山 → 常山北明 + 常山药业"""
+    @patch("src.services.name_to_code_resolver._get_akshare_name_to_code")
+    def test_changshan_two_a_shares(self, mock_akshare):
+        """常山 → 常山北明 + 常山药业（AkShare 兜底）"""
+        mock_akshare.return_value = {
+            "常山北明": "000158",
+            "常山药业": "300255",
+        }
         results = resolve_name_to_code_list("常山")
         codes = {e["code"] for e in results}
         assert "000158" in codes, f"Expected 常山北明(000158) in {results}"
@@ -306,21 +322,31 @@ class TestResolveNameToCodeList:
         results = resolve_name_to_code_list("贵州茅台")
         _assert_in_list(results, "600519", name="贵州茅台", market="a")
 
-    # ---- 代码格式带市场后缀 ----
+    # ---- 代码格式带市场提示（市场由代码推断，提示仅用于过滤） ----
 
     def test_code_with_market_suffix(self):
-        """600519A股 → 识别为代码 600519，市场 a"""
+        """600519A股 → 代码 600519 市场 a，提示 a 匹配 → 返回"""
         results = resolve_name_to_code_list("600519A股")
         assert len(results) == 1
         assert results[0]["code"] == "600519"
         assert results[0]["market"] == "a"
 
     def test_code_with_market_prefix(self):
-        """美股BABA → 识别为代码 BABA，市场 us"""
+        """美股BABA → 代码 BABA 市场 us，提示 us 匹配 → 返回"""
         results = resolve_name_to_code_list("美股BABA")
         assert len(results) == 1
         assert results[0]["code"] == "BABA"
         assert results[0]["market"] == "us"
+
+    def test_code_market_hint_conflict_suffix(self):
+        """美股600519 → 代码市场 a ≠ 提示 us，过滤后返回空"""
+        results = resolve_name_to_code_list("美股600519")
+        assert results == []
+
+    def test_code_market_hint_conflict_prefix(self):
+        """A股BABA → 代码市场 us ≠ 提示 a，过滤后返回空"""
+        results = resolve_name_to_code_list("A股BABA")
+        assert results == []
 
     # ---- 带 market 后缀过滤 ----
 
@@ -331,7 +357,7 @@ class TestResolveNameToCodeList:
         for e in results:
             assert e["market"] == "a"
 
-    # ---- AkShare mock: 非 CJK 跳过 ----
+    # ---- AkShare mock: 调用条件 ----
 
     @patch("src.services.name_to_code_resolver._get_akshare_name_to_code")
     def test_non_cjk_skips_akshare(self, mock_akshare):
@@ -339,6 +365,16 @@ class TestResolveNameToCodeList:
         mock_akshare.return_value = {}
         results = resolve_name_to_code_list("notfound")
         assert results == []
+        mock_akshare.assert_not_called()
+
+    @patch("src.services.name_to_code_resolver._get_akshare_name_to_code")
+    def test_local_result_skips_akshare(self, mock_akshare):
+        """本地名称匹配命中时不调用 AkShare（仅本地无结果时兜底）"""
+        mock_akshare.return_value = {}
+        # "茅台" 本地子串匹配到贵州茅台，不应触发 AkShare
+        results = resolve_name_to_code_list("茅台")
+        assert len(results) >= 1
+        _assert_in_list(results, "600519", name="贵州茅台", market="a")
         mock_akshare.assert_not_called()
 
     # ---- AkShare mock: 三花 ----
@@ -355,13 +391,13 @@ class TestResolveNameToCodeList:
 
     @patch("src.services.name_to_code_resolver._get_akshare_name_to_code")
     def test_sanhua_hk_suffix_empty_when_no_hk_data(self, mock_akshare):
-        """三花港股 → 无结果（数据中无港股三花）"""
+        """三花港股 → market=hk 时跳过 AkShare（仅提供 A 股），本地无港股 → 空"""
         mock_akshare.return_value = {
             "三花智控": "002050",
         }
         results = resolve_name_to_code_list("三花港股")
-        # AkShare 只有 A 股，suffix 过滤到 hk → 空
         assert len(results) == 0
+        mock_akshare.assert_not_called()
 
     @patch("src.services.name_to_code_resolver._get_akshare_name_to_code")
     def test_sanhua_akshare_substring_multiple(self, mock_akshare):

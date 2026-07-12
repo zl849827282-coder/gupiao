@@ -8,6 +8,7 @@ Covers:
 - AkShare fallback (mocked)
 - Fuzzy match (difflib)
 - Ambiguous names return None
+- resolve_name_to_code_list: multi-candidate resolution
 """
 
 import pytest
@@ -15,6 +16,7 @@ from unittest.mock import patch
 
 from src.services.name_to_code_resolver import (
     resolve_name_to_code,
+    resolve_name_to_code_list,
     _is_code_like,
     _normalize_code,
     _build_reverse_map_no_duplicates,
@@ -160,3 +162,233 @@ class TestResolveNameToCode:
         result = resolve_name_to_code("aaaaaaa")
         assert result is None
         mock_akshare.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# resolve_name_to_code_list
+# ---------------------------------------------------------------------------
+
+
+def _codes(results):
+    """Extract just the code list from results for concise assertions."""
+    return [r["code"] for r in results]
+
+
+def _names(results):
+    """Extract just the name list from results."""
+    return [r["name"] for r in results]
+
+
+def _markets(results):
+    """Extract just the market list from results."""
+    return [r["market"] for r in results]
+
+
+class TestResolveNameToCodeList:
+    """Tests for resolve_name_to_code_list — multi-candidate resolution."""
+
+    # --- empty / invalid input ---
+
+    def test_empty_input_returns_empty(self):
+        assert resolve_name_to_code_list("") == []
+        assert resolve_name_to_code_list("   ") == []
+        assert resolve_name_to_code_list(None) == []  # type: ignore
+
+    # --- code-like input (step 1) ---
+
+    def test_code_like_a_share_6_digits(self):
+        """600001 -> [600001(a股)]"""
+        r = resolve_name_to_code_list("600001")
+        assert _codes(r) == ["600001"]
+        assert _names(r) == ["600001"]  # not in STOCK_NAME_MAP → name = code
+        assert _markets(r) == ["a"]
+
+    def test_code_like_us_ticker(self):
+        """HKD -> [HKD(us)]"""
+        r = resolve_name_to_code_list("HKD")
+        assert _codes(r) == ["HKD"]
+        assert _names(r) == ["HKD"]
+        assert _markets(r) == ["us"]
+
+    def test_code_like_a_share_with_suffix(self):
+        """600519.SH -> [600519(a股)]"""
+        r = resolve_name_to_code_list("600519.SH")
+        assert _codes(r) == ["600519"]
+        assert _names(r) == ["贵州茅台"]  # resolved from STOCK_NAME_MAP
+
+    # --- market prefix / suffix (step 0 + 1b) ---
+
+    def test_a_share_prefix_with_code(self):
+        """A股600001 -> [600001(a股)]"""
+        r = resolve_name_to_code_list("A股600001")
+        assert _codes(r) == ["600001"]
+        assert _markets(r) == ["a"]
+
+    def test_us_market_prefix_with_code(self):
+        """美股HKD -> [HKD(us)]"""
+        r = resolve_name_to_code_list("美股HKD")
+        assert _codes(r) == ["HKD"]
+        assert _markets(r) == ["us"]
+
+    def test_hk_single_char_suffix_with_code(self):
+        """09988港 -> [阿里巴巴hk]"""
+        r = resolve_name_to_code_list("09988港")
+        assert _codes(r) == ["09988"]
+        assert _names(r) == ["阿里巴巴"]
+        assert _markets(r) == ["hk"]
+
+    # --- market prefix/suffix contradiction (step 1b + filter) ---
+
+    def test_hk_market_prefix_with_us_code_returns_empty(self):
+        """港股BABA -> [] — BABA is US stock, user asks for HK"""
+        r = resolve_name_to_code_list("港股BABA")
+        assert r == []
+
+    def test_hk_market_suffix_with_us_code_returns_empty(self):
+        """BABA港股 -> [] — BABA is US stock, user asks for HK"""
+        r = resolve_name_to_code_list("BABA港股")
+        assert r == []
+
+    def test_a_market_prefix_with_hk_code_returns_empty(self):
+        """A股09988 -> [] — 09988 is HK stock, user asks for A-share"""
+        r = resolve_name_to_code_list("A股09988")
+        assert r == []
+
+    def test_a_market_suffix_with_hk_code_returns_empty(self):
+        """09988A股 -> [] — 09988 is HK stock, user asks for A-share"""
+        r = resolve_name_to_code_list("09988A股")
+        assert r == []
+
+    # --- exact name match (step 2) ---
+
+    def test_exact_name_match(self):
+        """贵州茅台 -> [贵州茅台(a)]"""
+        r = resolve_name_to_code_list("贵州茅台")
+        assert _codes(r) == ["600519"]
+        assert _names(r) == ["贵州茅台"]
+        assert _markets(r) == ["a"]
+
+    # --- substring match (step 4) ---
+
+    def test_substring_match_single(self):
+        """茅台 -> [贵州茅台]"""
+        r = resolve_name_to_code_list("茅台")
+        assert _codes(r) == ["600519"]
+        assert _names(r) == ["贵州茅台"]
+
+    def test_substring_match_multiple_dongfang(self):
+        """东方 -> substring match, 东方财富 at minimum"""
+        r = resolve_name_to_code_list("东方")
+        assert len(r) >= 1
+        assert len(r) <= 5
+        codes = _codes(r)
+        assert "300059" in codes  # 东方财富
+        # 东方 should not include unrelated stocks
+        for entry in r:
+            assert "东方" in entry["name"]
+
+    # --- ambiguous name (step 3) ---
+
+    def test_ambiguous_name_returns_all(self):
+        """阿里巴巴 -> [阿里巴巴hk, 阿里巴巴us]"""
+        r = resolve_name_to_code_list("阿里巴巴")
+        assert len(r) == 2
+        assert _codes(r) == ["09988", "BABA"]  # HK first, then US
+        assert _names(r) == ["阿里巴巴", "阿里巴巴"]
+        assert _markets(r) == ["hk", "us"]
+
+    def test_substring_ali_finds_both(self):
+        """阿里 -> [阿里巴巴hk, 阿里巴巴us]"""
+        r = resolve_name_to_code_list("阿里")
+        assert len(r) == 2
+        assert _codes(r) == ["09988", "BABA"]
+        assert _names(r) == ["阿里巴巴", "阿里巴巴"]
+
+    # --- market suffix/prefix filter (step 0 + filter) ---
+
+    def test_substring_with_hk_market_suffix(self):
+        """阿里港股 -> [阿里巴巴hk]"""
+        r = resolve_name_to_code_list("阿里港股")
+        assert len(r) == 1
+        assert _codes(r) == ["09988"]
+        assert _names(r) == ["阿里巴巴"]
+        assert _markets(r) == ["hk"]
+
+    def test_substring_with_hk_market_prefix(self):
+        """港股阿里 -> [阿里巴巴hk]"""
+        r = resolve_name_to_code_list("港股阿里")
+        assert len(r) == 1
+        assert _codes(r) == ["09988"]
+        assert _names(r) == ["阿里巴巴"]
+        assert _markets(r) == ["hk"]
+
+    # --- pinyin-substring fuzzy match (step 5) ---
+
+    def test_pinyin_substring_typo(self):
+        """毛台 -> [贵州茅台] (pinyin: maotai in guizhoumaotai)"""
+        r = resolve_name_to_code_list("毛台")
+        assert len(r) >= 1
+        assert "600519" in _codes(r)
+        # name should be 贵州茅台 or 茅台
+        assert any("茅台" in n for n in _names(r))
+
+    # --- difflib fuzzy match (step 7) ---
+
+    @patch("src.services.name_to_code_resolver._get_akshare_name_to_code")
+    def test_fuzzy_match_typo(self, mock_akshare):
+        """贵州茅苔 -> fuzzy match to 贵州茅台"""
+        mock_akshare.return_value = {}
+        r = resolve_name_to_code_list("贵州茅苔")
+        assert len(r) >= 1
+        assert "600519" in _codes(r)
+
+    # --- result cap at 5 ---
+
+    @patch("src.services.name_to_code_resolver._get_akshare_name_to_code")
+    def test_result_capped_at_5(self, mock_akshare):
+        """Simulate many matches and verify cap at 5."""
+        mock_akshare.return_value = {
+            "东方航空": "600115",
+            "东方通信": "600776",
+            "东方电气": "600875",
+            "东方集团": "600811",
+            "东方明珠": "600832",
+            "东方铁塔": "002545",
+            "东方雨虹": "002271",
+        }
+        r = resolve_name_to_code_list("东方")
+        assert len(r) <= 5
+
+    # --- substring with mocked data for 常山 ---
+
+    def test_substring_changshan_with_mocked_map(self):
+        """常山 -> [常山北明, 常山药业]"""
+        extra = {
+            "000158": "常山北明",
+            "300255": "常山药业",
+        }
+        with patch(
+            "src.services.name_to_code_resolver.STOCK_NAME_MAP",
+            {**extra},  # minimal map so no other noise
+        ):
+            # We also need to rebuild the module-level caches for the test.
+            # Patch the cached indexes directly.
+            with patch(
+                "src.services.name_to_code_resolver._LOCAL_REVERSE_MAP",
+                {"常山北明": "000158", "常山药业": "300255"},
+            ), patch(
+                "src.services.name_to_code_resolver._LOCAL_AMBIGUOUS_ENTRIES",
+                {},
+            ), patch(
+                "src.services.name_to_code_resolver._LOCAL_AMBIGUOUS_NAMES",
+                set(),
+            ), patch(
+                "src.services.name_to_code_resolver._get_akshare_name_to_code",
+                return_value={},
+            ):
+                r = resolve_name_to_code_list("常山")
+                codes = _codes(r)
+                assert "000158" in codes
+                assert "300255" in codes
+                assert len(r) == 2
+                assert _names(r) == ["常山北明", "常山药业"]

@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
 - [新功能] 飞书推送新增文件上传能力：`FeishuSender.send_feishu_file(file_path)` 通过 App Bot SDK (`im.v1.file.create`) 上传文件并发送文件消息；Webhook 模式回退为发送文件内容文本；新增 `FEISHU_SEND_AS_FILE=true` 配置开关，开启后飞书以文件形式发送报告而非文字消息。
 - [新功能] 多 Agent 编排 Pipeline 新增子 Agent 独立超时钳位：支持 6 个环境变量为 TechnicalAgent、IntelAgent、RiskAgent、DecisionAgent、PortfolioAgent、SkillAgent 各自配置独立硬上限，互不挤占配额；默认 0 表示关闭钳位。
+- [新功能] `src/services/name_to_code_resolver.py:resolve_name_to_code_list` 多候选股票名称解析：支持子串匹配（"茅台"→"贵州茅台"）、跨市场歧义返回全部候选（A股→港股→美股排序）、市场前后缀消歧（"阿里港股"/"港股阿里"→仅港股），结果上限 5 条。当前作为内部能力预置，暂未接入 API/Bot 等生产入口，仅为超前测试。
 
 ## [3.25.0] - 2026-07-03
 

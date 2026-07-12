@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import difflib
 import logging
+import re
 import time
-from typing import Dict, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from src.data.stock_mapping import STOCK_NAME_MAP
 from src.services.stock_code_utils import is_code_like, normalize_code
@@ -57,6 +58,60 @@ def _build_reverse_map_no_duplicates(
     return {name: next(iter(codes)) for name, codes in name_to_codes.items() if len(codes) == 1}
 
 
+def _infer_market_from_code(code: str) -> str:
+    """根据代码格式推断市场: a / hk / us / tw / jp / kr / ""。"""
+    if not code:
+        return ""
+    code_upper = code.upper()
+    if re.match(r'^HK\d{1,5}$', code_upper):
+        return "hk"
+    if code_upper.endswith(".T"):
+        return "jp"
+    if code_upper.endswith(".TW") or code_upper.endswith(".TWO"):
+        return "tw"
+    if code_upper.endswith(".KS") or code_upper.endswith(".KQ"):
+        return "kr"
+    if re.match(r'^\d{5}$', code_upper):
+        return "hk"
+    if re.match(r'^\d{6}$', code_upper):
+        return "a"
+    if re.match(r'^[A-Z]{1,5}(\.[A-Z]{1,3})?$', code_upper):
+        return "us"
+    return ""
+
+
+# 市场指示符按长度降序（长优先匹配，如"港股"优先于"港"）
+_MARKET_INDICATORS: List[Tuple[str, str]] = sorted(
+    [("A股", "a"), ("港股", "hk"), ("H股", "hk"), ("美股", "us"), ("港", "hk")],
+    key=lambda x: len(x[0]), reverse=True,
+)
+
+
+def _parse_input(s: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """将输入拆解为 (code, market, name) 三元组。
+
+    输入仅由代码(数字/字母)、市场(字母/汉字)、名字(汉字/字母/数字)
+    三种元素组成。至多返回一个 code 或 name，外加可选的市场标记。
+    """
+    for indicator, mkt in _MARKET_INDICATORS:
+        # 后缀形式: "阿里港股", "09988港"
+        if s.endswith(indicator) and len(s) > len(indicator):
+            rest = s[:-len(indicator)]
+            if len(indicator) == 1 and not _is_code_like(rest):
+                continue  # "港"仅当紧邻代码时才算市场指示符，避免误匹配"香港"
+            return (rest, mkt, None) if _is_code_like(rest) else (None, mkt, rest)
+        # 前缀形式: "港股阿里", "港09988"
+        if s.startswith(indicator) and len(s) > len(indicator):
+            rest = s[len(indicator):]
+            if len(indicator) == 1 and not _is_code_like(rest):
+                continue
+            return (rest, mkt, None) if _is_code_like(rest) else (None, mkt, rest)
+    # 无市场指示符
+    if _is_code_like(s):
+        return (s, None, None)
+    return (None, None, s)
+
+
 def _build_local_name_indexes(code_to_name: Dict[str, str]) -> Tuple[Dict[str, str], Set[str]]:
     """
     Build cached local lookup structures:
@@ -86,6 +141,18 @@ def _build_local_name_indexes(code_to_name: Dict[str, str]) -> Tuple[Dict[str, s
 
 
 _LOCAL_REVERSE_MAP, _LOCAL_AMBIGUOUS_NAMES = _build_local_name_indexes(STOCK_NAME_MAP)
+
+# Extended ambiguous index for resolve_name_to_code_list:
+# name → list of (code, market) for disambiguation by market suffix.
+_LOCAL_AMBIGUOUS_ENTRIES: Dict[str, List[Tuple[str, str]]] = {}
+for _name in _LOCAL_AMBIGUOUS_NAMES:
+    _codes = sorted(
+        code for code, nm in STOCK_NAME_MAP.items() if nm and nm.strip() == _name
+    )
+    if len(_codes) > 1:
+        _LOCAL_AMBIGUOUS_ENTRIES[_name] = [
+            (code, _infer_market_from_code(code)) for code in _codes
+        ]
 
 
 def _get_akshare_name_to_code() -> Optional[Dict[str, str]]:
@@ -221,3 +288,144 @@ def resolve_name_to_code(name: str) -> Optional[str]:
 
     logger.debug(f"[NameResolver] 解析失败: {s}")
     return None
+
+
+# 市场排序优先级: A股 → 港股 → 美股 → 台股 → 日股 → 韩股
+_MARKET_ORDER: Dict[str, int] = {"a": 0, "hk": 1, "us": 2, "tw": 3, "jp": 4, "kr": 5}
+
+
+def resolve_name_to_code_list(name: str) -> List[Dict[str, str]]:
+    """将股票名称或代码解析为候选代码列表（最多 5 条，按 A股→港股→美股 排序）。
+
+    输入可附带市场指示符（如 "阿里港股"、"A股600001"）以过滤结果。
+    策略：解析 → 代码直查 → 名称精确/歧义/子串 → 拼音/akshare/模糊。
+    """
+    if not name or not isinstance(name, str):
+        return []
+    s = name.strip()
+    if not s:
+        return []
+
+    # Phase 1: 解析输入为 (code, market, name) 三元组
+    code_part, market, name_part = _parse_input(s)
+
+    results: Dict[str, Dict[str, str]] = {}
+
+    def _add(code: str, display_name: str) -> None:
+        if code not in results:
+            results[code] = {
+                "code": code,
+                "name": display_name,
+                "market": _infer_market_from_code(code),
+            }
+
+    # Phase 2: 解析
+    # -- 2a. 代码元素 --
+    if code_part:
+        normalized = _normalize_code(code_part)
+        if not normalized:
+            return []
+        inferred_mkt = _infer_market_from_code(normalized)
+        if market and market != inferred_mkt:  # 市场矛盾：如"A股09988"
+            return []
+        _add(normalized, STOCK_NAME_MAP.get(normalized, normalized))
+        return list(results.values())
+
+    # -- 2b. 名称元素 --
+    query = name_part
+    if not query:
+        return []
+
+    if query in _LOCAL_REVERSE_MAP:
+        _add(_LOCAL_REVERSE_MAP[query], query)
+    if query in _LOCAL_AMBIGUOUS_ENTRIES:
+        for code, _ in _LOCAL_AMBIGUOUS_ENTRIES[query]:
+            _add(code, query)
+    _add_substring_matches(query, STOCK_NAME_MAP, results)
+
+    # CJK 回退（仅在结果为空时触发）
+    if _contains_cjk(query) and not results:
+        # 拼音子串匹配（如 "毛台" pinyin "maotai" ⊂ "guizhoumaotai" 贵州茅台）
+        try:
+            from pypinyin import lazy_pinyin
+            input_py = "".join(lazy_pinyin(query)).lower()
+            if len(input_py) >= 3:
+                for nm in set(_LOCAL_REVERSE_MAP.keys()) | set(_LOCAL_AMBIGUOUS_ENTRIES.keys()):
+                    try:
+                        if input_py in "".join(lazy_pinyin(nm)).lower():
+                            if nm in _LOCAL_REVERSE_MAP:
+                                _add(_LOCAL_REVERSE_MAP[nm], nm)
+                            elif nm in _LOCAL_AMBIGUOUS_ENTRIES:
+                                for code, _ in _LOCAL_AMBIGUOUS_ENTRIES[nm]:
+                                    _add(code, nm)
+                    except Exception:
+                        continue
+        except (ImportError, Exception):
+            pass
+
+        # AkShare（仅 A 股；用户明确筛选 hk/us 时跳过）
+        akshare_map: Optional[Dict[str, str]] = None
+        if not results and market not in ("hk", "us"):
+            akshare_map = _get_akshare_name_to_code()
+            if akshare_map:
+                if query in akshare_map:
+                    _add(akshare_map[query], query)
+                _add_substring_matches(query, akshare_map, results)
+
+        # difflib 模糊匹配 + 单字笔误兜底
+        if not results and len(query) > 1:
+            if akshare_map is None:
+                akshare_map = _get_akshare_name_to_code()
+            all_name_to_code = dict(_LOCAL_REVERSE_MAP)
+            if akshare_map:
+                for nm, code in akshare_map.items():
+                    all_name_to_code.setdefault(nm, code)
+            names = list(all_name_to_code.keys())
+
+            cutoff = 0.8 if len(query) > 2 else 0.6
+            for m in difflib.get_close_matches(query, names, n=5, cutoff=cutoff):
+                _add(all_name_to_code[m], m)
+            if not results:
+                for m in difflib.get_close_matches(query, names, n=10, cutoff=0.5):
+                    if _is_single_char_typo(query, m):
+                        _add(all_name_to_code[m], m)
+
+    # Phase 3: 排序 → 市场过滤 → 上限 5 条
+    sorted_results = sorted(
+        results.values(),
+        key=lambda x: (_MARKET_ORDER.get(x["market"], 99), x["code"]),
+    )
+    if market in ("a", "hk", "us"):
+        sorted_results = [r for r in sorted_results if r["market"] == market]
+    return sorted_results[:5]
+
+
+def _add_substring_matches(
+    fragment: str,
+    source_map: Dict[str, str],
+    results: Dict[str, Dict[str, str]],
+) -> None:
+    """Scan *source_map* (code→name or name→code) for names containing *fragment*.
+
+    Adds entries to *results* dict keyed by code.
+    """
+    for key, val in source_map.items():
+        if not key or not val:
+            continue
+        # source_map can be STOCK_NAME_MAP (code→name) or akshare (name→code)
+        # Detect direction: if key looks like a code, it's code→name
+        if _is_code_like(key):
+            code, full_name = key, str(val).strip()
+        else:
+            code, full_name = str(val).strip(), key
+
+        if not full_name or not code:
+            continue
+        if code in results:
+            continue
+        if fragment in full_name:
+            results[code] = {
+                "code": code,
+                "name": full_name,
+                "market": _infer_market_from_code(code),
+            }

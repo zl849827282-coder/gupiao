@@ -1,13 +1,13 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, ChevronDown, CircleAlert, CircleDashed, Clock, Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
-import { useAuth, useSystemConfig } from '../hooks';
+import { useAuth, useSystemConfig, useUnsavedChangesGuard } from '../hooks';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
 import { createParsedApiError, getParsedApiError, type ParsedApiError } from '../api/error';
 import { analysisApi } from '../api/analysis';
 import { alphasiftApi, notifyAlphaSiftConfigChanged, notifySystemConfigChanged } from '../api/alphasift';
 import { systemConfigApi } from '../api/systemConfig';
-import { ApiErrorAlert, Button, ConfirmDialog, EmptyState } from '../components/common';
+import { ApiErrorAlert, Button, ConfirmDialog, EmptyState, StickyActionBar } from '../components/common';
 import {
   AuthSettingsCard,
   ChangePasswordCard,
@@ -569,6 +569,7 @@ type SchedulerSettingsCardProps = {
   disabled: boolean;
   issueByKey: Record<string, ConfigValidationIssue[]>;
   statusRefreshToken: number;
+  overrideResetToken?: number;
   onChange: (key: string, value: string) => void;
   onSchedulerStateChange?: (payload: {
     runtimeEnabled: boolean | null;
@@ -583,6 +584,7 @@ const SchedulerSettingsCard: React.FC<SchedulerSettingsCardProps> = ({
   disabled,
   issueByKey,
   statusRefreshToken,
+  overrideResetToken,
   onChange,
   onSchedulerStateChange,
   t,
@@ -631,6 +633,16 @@ const SchedulerSettingsCard: React.FC<SchedulerSettingsCardProps> = ({
       overrideEnabled: scheduleEnabledOverride,
     });
   }, [onSchedulerStateChange, status?.enabled, scheduleEnabledOverride]);
+
+  // Parent bumps `overrideResetToken` when the user discards changes, so the
+  // local enabled override must fall back to the runtime status. Skipping the
+  // initial token value avoids clearing a fresh override on mount.
+  useEffect(() => {
+    if (!overrideResetToken) {
+      return;
+    }
+    setScheduleEnabledOverride(null);
+  }, [overrideResetToken]);
 
   if (!hasSchedulerSettings) {
     return null;
@@ -859,6 +871,7 @@ const SettingsPage: React.FC = () => {
   const [schedulerStatusRefreshToken, setSchedulerStatusRefreshToken] = useState(0);
   const [schedulerRuntimeEnabled, setSchedulerRuntimeEnabled] = useState<boolean | null>(null);
   const [schedulerOverrideFromUi, setSchedulerOverrideFromUi] = useState<boolean | null>(null);
+  const [schedulerOverrideResetToken, setSchedulerOverrideResetToken] = useState(0);
   const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
   const [isRefreshingSetupStatus, setIsRefreshingSetupStatus] = useState(false);
   const [setupStatusError, setSetupStatusError] = useState<ParsedApiError | null>(null);
@@ -866,6 +879,7 @@ const SettingsPage: React.FC = () => {
   const [setupSmokeError, setSetupSmokeError] = useState<ParsedApiError | null>(null);
   const [setupSmokeSuccess, setSetupSmokeSuccess] = useState('');
   const [llmChannelDraftItems, setLlmChannelDraftItems] = useState<SystemConfigUpdateItem[]>([]);
+  const [llmChannelResetToken, setLlmChannelResetToken] = useState(0);
   const envBackupImportRef = useRef<HTMLInputElement | null>(null);
   const setupStatusRequestIdRef = useRef(0);
   const desktopRuntimeApi = getDesktopRuntimeApi();
@@ -888,6 +902,7 @@ const SettingsPage: React.FC = () => {
     activeCategory,
     setActiveCategory,
     hasDirty,
+    dirtyKeys,
     dirtyCount,
     toast,
     clearToast,
@@ -1024,8 +1039,47 @@ const SettingsPage: React.FC = () => {
     && schedulerOverrideFromUi !== schedulerRuntimeEnabled;
   const hasRuntimeSchedulerMismatchInDraft = hasRuntimeSchedulerMismatch
     && !currentChangedItems.some((item) => item.key === 'SCHEDULE_ENABLED');
-  const effectiveHasDirty = hasDirty || hasRuntimeSchedulerMismatchInDraft;
-  const effectiveDirtyCount = dirtyCount + (hasRuntimeSchedulerMismatchInDraft ? 1 : 0);
+  // The AI-model channel editor owns a local draft (reported via onDraftItemsChange)
+  // with its own "save AI config" flow, so its keys never surface in `dirtyKeys`.
+  // It is still user-editable settings that #1948 promises to guard, so fold it into
+  // the same unsaved semantics as generic drafts and the scheduler override.
+  const llmChannelDirtyCount = llmChannelDraftItems.length;
+  const effectiveHasDirty = hasDirty || hasRuntimeSchedulerMismatchInDraft || llmChannelDirtyCount > 0;
+  const effectiveDirtyCount = dirtyCount
+    + (hasRuntimeSchedulerMismatchInDraft ? 1 : 0)
+    + llmChannelDirtyCount;
+
+  useUnsavedChangesGuard(effectiveHasDirty);
+
+  const dirtyCountByCategory = useMemo(() => {
+    const counts: Record<string, number> = {};
+    const keyToCategory: Record<string, string> = {};
+    for (const [category, items] of Object.entries(itemsByCategory)) {
+      for (const item of items) {
+        keyToCategory[item.key] = category;
+      }
+    }
+    for (const key of dirtyKeys) {
+      const category = keyToCategory[key];
+      if (category) {
+        counts[category] = (counts[category] ?? 0) + 1;
+      }
+    }
+    // The scheduler runtime override is an unsaved source that never lands in
+    // `dirtyKeys` (SCHEDULE_ENABLED is not written to the config draft). Attribute
+    // it to the category that owns SCHEDULE_ENABLED so the nav badge stays in sync
+    // with the sticky bar and the beforeunload guard.
+    if (hasRuntimeSchedulerMismatchInDraft) {
+      const schedulerCategory = keyToCategory['SCHEDULE_ENABLED'] ?? 'system';
+      counts[schedulerCategory] = (counts[schedulerCategory] ?? 0) + 1;
+    }
+    // The AI channel editor lives in the ai_model category; its draft keys are hidden
+    // from the generic fields, so attribute the unsaved count here explicitly.
+    if (llmChannelDirtyCount > 0) {
+      counts['ai_model'] = (counts['ai_model'] ?? 0) + llmChannelDirtyCount;
+    }
+    return counts;
+  }, [dirtyKeys, itemsByCategory, hasRuntimeSchedulerMismatchInDraft, llmChannelDirtyCount]);
 
   const handleSchedulerRuntimeStateChange = useCallback(({ runtimeEnabled, overrideEnabled }: {
     runtimeEnabled: boolean | null;
@@ -1034,6 +1088,20 @@ const SettingsPage: React.FC = () => {
     setSchedulerRuntimeEnabled(runtimeEnabled);
     setSchedulerOverrideFromUi(overrideEnabled);
   }, []);
+
+  // Discard must clear every source that feeds `effectiveHasDirty`, not just the
+  // system-config draft. Both the scheduler card and the LLM channel editor keep
+  // their own local state, so we clear the config draft, reset the scheduler
+  // override, and bump per-child reset tokens so those subcomponents drop their
+  // in-progress drafts too; otherwise the unsaved bar and beforeunload guard would
+  // linger after a discard.
+  const handleDiscardChanges = useCallback(() => {
+    resetDraft();
+    setSchedulerOverrideFromUi(null);
+    setSchedulerOverrideResetToken((token) => token + 1);
+    setLlmChannelDraftItems([]);
+    setLlmChannelResetToken((token) => token + 1);
+  }, [resetDraft]);
 
   // UI rendering rule only: hide channel-managed and legacy provider-specific
   // LLM keys from generic fields when channel mode is active. This does not
@@ -1439,7 +1507,7 @@ const SettingsPage: React.FC = () => {
               variant="settings-secondary"
               size="sm"
               className="px-2.5"
-              onClick={resetDraft}
+              onClick={handleDiscardChanges}
               disabled={isLoading || isSaving}
             >
               <RefreshCw className="h-4 w-4" aria-hidden="true" />
@@ -1494,6 +1562,7 @@ const SettingsPage: React.FC = () => {
               itemsByCategory={itemsByCategory}
               activeCategory={activeCategory}
               onSelect={setActiveCategory}
+              dirtyCountByCategory={dirtyCountByCategory}
             />
           </aside>
 
@@ -1571,6 +1640,7 @@ const SettingsPage: React.FC = () => {
                 disabled={isSaving || isLoading}
                 issueByKey={issueByKey}
                 statusRefreshToken={schedulerStatusRefreshToken}
+                overrideResetToken={schedulerOverrideResetToken}
                 onSchedulerStateChange={handleSchedulerRuntimeStateChange}
                 onChange={setDraftValue}
                 t={t}
@@ -1765,6 +1835,7 @@ const SettingsPage: React.FC = () => {
                   items={rawActiveItems}
                   configVersion={configVersion}
                   maskToken={maskToken}
+                  resetToken={llmChannelResetToken}
                   onDraftItemsChange={handleLlmChannelDraftItemsChange}
                   onSaved={async (updatedItems) => {
                     setLlmChannelDraftItems([]);
@@ -1803,6 +1874,34 @@ const SettingsPage: React.FC = () => {
           </section>
         </div>
       )}
+
+      {!isLoading && effectiveHasDirty ? (
+        <StickyActionBar>
+          <span className="mr-auto text-sm text-muted-text">
+            {t('settings.unsavedBarText', { count: effectiveDirtyCount })}
+          </span>
+          <Button
+            type="button"
+            variant="settings-secondary"
+            size="sm"
+            onClick={handleDiscardChanges}
+            disabled={isLoading || isSaving}
+          >
+            {t('settings.discardChanges')}
+          </Button>
+          <Button
+            type="button"
+            variant="settings-primary"
+            size="sm"
+            onClick={() => void handleSaveConfig()}
+            disabled={isSaving || isLoading}
+            isLoading={isSaving}
+            loadingText={t('settings.saving')}
+          >
+            {t('settings.saveConfig')}
+          </Button>
+        </StickyActionBar>
+      ) : null}
 
       {toast ? (
         <div className="fixed bottom-5 right-5 z-50 w-[320px] max-w-[calc(100vw-24px)]">
